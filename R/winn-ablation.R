@@ -16,30 +16,15 @@
 #' @param drift_gate One of `"none"`, `"selective"`, or `"all"`.
 #' @param batch_gate One of `"none"`, `"selective"`, or `"all"`.
 #' @param pqn_mode One of `"none"` or `"shrink"`.
-#' @param fdr_threshold Fixed threshold: per-segment FWER for permutation
-#' drift selection, BH FDR for batch selection and asymptotic drift selection.
+#' @param fdr_threshold Fixed FDR threshold for drift and batch gates.
 #' @param test Autocorrelation test, normally `"Ljung-Box"`.
 #' @param lag Optional fixed lag; `NULL` uses the package's adaptive lag.
 #' @param ljung_box_fitdf Non-negative Ljung-Box fitted-model degrees of
-#' freedom. Must be `0` for permutation calibration.
+#' freedom. The default is `0`; use `1` only for legacy reproduction.
 #' @param spline_method Drift smoother, normally `"conservative"`.
 #' @param return_intermediates Whether to return all stage matrices.
 #' @param return_diagnostics Whether to return gate and magnitude diagnostics.
 #'
-#' @param drift_calibration `"permutation"` (default) uses 999 shared column
-#' permutations and a single-step maxT family-wise gate for Ljung-Box statistics.
-#' `"asymptotic"` reproduces the legacy chi-square p-values and BH gate.
-#' The DW test retains its asymptotic p-values and BH adjustment.
-#' @param n_permutations Positive integer number of random permutations (default
-#' `999`). The observed ordering is additionally included by the +1 correction.
-#' @param permutation_seed Non-negative integer local seed (default `104729`).
-#' The caller's `.Random.seed` and RNG kinds are restored. R's cached
-#' Box-Muller normal variate is reset by local seeding; use Inversion normals
-#' if the subsequent normal stream must be identical.
-#' R >= 3.6 uses the Rejection sample kind;
-#' older R uses its supported sample kind and may give different permutations.
-#' @details See [autocorrelation_correct()] for the permutation null and the
-#' scope of family-wise error control. All other correction stages are unchanged.
 #' @return A list containing the final matrix, intermediate matrices,
 #' diagnostics, stage runtimes, and the exact fixed configuration.
 #' @examples
@@ -71,10 +56,7 @@ winn_ablation <- function(data,
                           ljung_box_fitdf = 0L,
                           spline_method = "conservative",
                           return_intermediates = TRUE,
-                          return_diagnostics = TRUE,
-                          drift_calibration = "permutation",
-                          n_permutations = 999L,
-                          permutation_seed = 104729L) {
+                          return_diagnostics = TRUE) {
   if (!is.matrix(data) && !is.data.frame(data)) {
     stop("Data must be a matrix or data frame.")
   }
@@ -91,9 +73,6 @@ winn_ablation <- function(data,
   .validate_control_samples(control_samples, ncol(data))
   .validate_probability(fdr_threshold, "fdr_threshold")
   ljung_box_fitdf <- .validate_ljung_box_fitdf(ljung_box_fitdf)
-  drift_calibration <- .validate_drift_calibration(
-    drift_calibration, n_permutations, permutation_seed, ljung_box_fitdf, test
-  )
   .validate_flag(use_outlier_shrinkage, "use_outlier_shrinkage")
   .validate_flag(return_intermediates, "return_intermediates")
   .validate_flag(return_diagnostics, "return_diagnostics")
@@ -136,9 +115,6 @@ winn_ablation <- function(data,
     lag = lag,
     test = test,
     ljung_box_fitdf = ljung_box_fitdf,
-    drift_calibration = drift_calibration,
-    n_permutations = n_permutations,
-    permutation_seed = permutation_seed,
     detrend = "mean",
     fdr_threshold = fdr_threshold,
     spline_method = spline_method,
@@ -234,9 +210,6 @@ winn_ablation <- function(data,
       pqn_mode = pqn_mode,
       fdr_threshold = fdr_threshold,
       test = test,
-      drift_calibration = if (identical(test, "Ljung-Box")) drift_calibration else "asymptotic",
-      n_permutations = if (identical(test, "Ljung-Box") && drift_calibration == "permutation") n_permutations else 0L,
-      permutation_seed = permutation_seed,
       ljung_box_fitdf = if (identical(test, "Ljung-Box")) ljung_box_fitdf else "not used",
       lag = if (is.null(lag)) "adaptive" else as.integer(lag),
       spline_method = spline_method,

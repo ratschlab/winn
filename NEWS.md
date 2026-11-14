@@ -1,20 +1,3 @@
-# winn 0.1.7.9999
-
-- Replaced the default asymptotic Ljung-Box/BH drift gate with a shared-column
-  permutation maxT gate (999 permutations, local seed 104729, +1 p-values).
-  This controls per-segment FWER under joint null-feature exchangeability for
-  independently fixed segments. The claim excludes inferred segmentation,
-  automatic tuning, and the complete correction pipeline.
-- Added `drift_calibration`, `n_permutations`, and `permutation_seed` to the
-  existing APIs, after all previous arguments. `drift_calibration = "asymptotic"`
-  retains legacy chi-square/BH behavior; nonzero `ljung_box_fitdf` requires it.
-  The legacy `fdr_threshold` argument sets the maxT FWER threshold for default
-  drift selection; the ANOVA batch gate still uses BH.
-- Added raw permutation and maxT-adjusted p-values and calibration metadata to
-  diagnostics; restored the caller's `.Random.seed` and RNG kinds (the R
-  Box-Muller cache limitation is documented). Preserved preprocessing, smoother,
-  batch correction, and PQN implementations.
-
 # winn 0.1.6
 
 - Fixed smooth terms in drift correction. Drift-smoothing formulas wrote the

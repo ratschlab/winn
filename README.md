@@ -132,7 +132,7 @@ step5 <- scale_by_batch(step4, batch = batch)  # optional
 When pooled QCs are available and you want the package to search across
 parameter settings, use `parameters = "auto"`. That mode is slower because it
 evaluates multiple combinations using the package's QC quality score. Auto mode
-requires at least two controls. It searches its internal gate thresholds, spline, and
+requires at least two controls. It searches its internal FDR, spline, and
 dilution-normalization grids; the corresponding `fdr_threshold`,
 `spline_method`, and `median_adjustment` arguments apply to fixed mode.
 
@@ -169,37 +169,12 @@ balance before correction. When biological groups follow the run order or
 occupy different batches, correction can remove real biological differences;
 low held-out QC CV does not establish that biology was preserved.
 
-The default drift gate calibrates the Ljung-Box statistic using 999 shared
-within-segment column permutations, then compares each feature against the
-permutation maximum across features (single-step maxT). Both raw and adjusted
-p-values include the observed ordering through the +1 correction, so they
-cannot be zero. This replaces the poorly calibrated chi-square/BH drift gate.
-The legacy option is `drift_calibration = "asymptotic"`.
-
-With independently fixed segments and joint exchangeability of null-feature
-profiles across their columns, maxT controls the probability of any false drift
-selection within each segment (FWER), allowing dependence across features.
-The legacy argument `fdr_threshold = 0.05` therefore specifies a 5% per-segment
-FWER threshold for drift; the separate ANOVA batch gate still uses BH.
-The guarantee does not extend to data-selected segmentation, parameter tuning,
-all segments jointly, or the complete correction pipeline.
-
-Serial dependence does not identify its cause. Periodic controls that differ
-systematically from study samples violate exchangeability and can generate
-selection without instrumental drift. Zero autocorrelation is a weaker null
-than exchangeability. Inspect diagnostics and use independent biological
-contrasts or replicates to assess preservation.
-
-`n_permutations` and `permutation_seed` control Monte Carlo resolution and
-reproducibility. Defaults are 999 and 104729, respectively; the minimum p-value
-is 0.001. The caller's `.Random.seed` and RNG kinds are restored on exit.
-R stores a cached Box-Muller normal variate outside `.Random.seed`, and local
-seeding resets that cache; use the default Inversion normal generator if the
-subsequent normal stream must remain identical. Fixed seeds make
-repeated analyses reproducible; the finite-sample guarantee is over the data
-and the uniform random permutations, not conditional on a particular seed.
-R >= 3.6 uses the Rejection sampling kind; older R can produce different
-permutations. Features with constant or untestable profiles are not selected.
+The Ljung-Box test detects serial dependence, not its cause. Periodic controls
+that differ systematically from study samples can generate dependence without
+instrumental drift. Its asymptotic p-values can also be poorly calibrated in
+short segments, so applying Benjamini-Hochberg at 5% does not guarantee 5%
+false-discovery control in every acquisition design. Inspect diagnostics and
+use independent biological contrasts or replicates to assess preservation.
 
 The main `winn()` wrapper always applies MAD outlier shrinkage. Rare biological
 responses can be reduced by this preparation. PQN can also reduce widespread,
@@ -215,7 +190,7 @@ that purpose.
   Ljung-Box lag.
 - The Ljung-Box default is `ljung_box_fitdf = 0`, because WiNN does not fit an
   ARMA model before testing. `ljung_box_fitdf = 1` is retained only for legacy
-  reproduction and sensitivity analysis with `drift_calibration = "asymptotic"`.
+  reproduction and sensitivity analysis.
 - With supplied `run_order`, WiNN sorts samples within each batch for both
   serial-dependence testing and drift fitting, then restores the input column
   order. If `run_order = NULL`, matrix-column order is treated as acquisition

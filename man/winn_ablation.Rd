@@ -20,7 +20,10 @@ winn_ablation(
   ljung_box_fitdf = 0L,
   spline_method = "conservative",
   return_intermediates = TRUE,
-  return_diagnostics = TRUE
+  return_diagnostics = TRUE,
+  drift_calibration = "permutation",
+  n_permutations = 999L,
+  permutation_seed = 104729L
 )
 }
 \arguments{
@@ -44,20 +47,36 @@ available through this interface.}
 
 \item{pqn_mode}{One of \code{"none"} or \code{"shrink"}.}
 
-\item{fdr_threshold}{Fixed FDR threshold for drift and batch gates.}
+\item{fdr_threshold}{Fixed threshold: per-segment FWER for permutation
+drift selection, BH FDR for batch selection and asymptotic drift selection.}
 
 \item{test}{Autocorrelation test, normally \code{"Ljung-Box"}.}
 
 \item{lag}{Optional fixed lag; \code{NULL} uses the package's adaptive lag.}
 
 \item{ljung_box_fitdf}{Non-negative Ljung-Box fitted-model degrees of
-freedom. The default is \code{0}; use \code{1} only for legacy reproduction.}
+freedom. Must be \code{0} for permutation calibration.}
 
 \item{spline_method}{Drift smoother, normally \code{"conservative"}.}
 
 \item{return_intermediates}{Whether to return all stage matrices.}
 
 \item{return_diagnostics}{Whether to return gate and magnitude diagnostics.}
+
+\item{drift_calibration}{\code{"permutation"} (default) uses 999 shared column
+permutations and a single-step maxT family-wise gate for Ljung-Box statistics.
+\code{"asymptotic"} reproduces the legacy chi-square p-values and BH gate.
+The DW test retains its asymptotic p-values and BH adjustment.}
+
+\item{n_permutations}{Positive integer number of random permutations (default
+\code{999}). The observed ordering is additionally included by the +1 correction.}
+
+\item{permutation_seed}{Non-negative integer local seed (default \code{104729}).
+The caller's \code{.Random.seed} and RNG kinds are restored. R's cached
+Box-Muller normal variate is reset by local seeding; use Inversion normals
+if the subsequent normal stream must be identical.
+R >= 3.6 uses the Rejection sample kind;
+older R uses its supported sample kind and may give different permutations.}
 }
 \value{
 A list containing the final matrix, intermediate matrices,
@@ -68,6 +87,10 @@ A thin, fixed-parameter orchestration layer around the package's existing
 outlier, drift, batch, and dilution-factor functions. It is intended for
 controlled mechanistic ablations and returns every intermediate matrix and
 gate diagnostic without changing the standard \code{\link[=winn]{winn()}} API.
+}
+\details{
+See \code{\link[=autocorrelation_correct]{autocorrelation_correct()}} for the permutation null and the
+scope of family-wise error control. All other correction stages are unchanged.
 }
 \examples{
 set.seed(1)

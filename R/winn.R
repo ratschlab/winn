@@ -369,6 +369,125 @@ adjust_outliers_mad <- function(data) {
   .inv_log1p(z, clamp_nonneg = TRUE)
 }
 
+.validate_drift_calibration <- function(drift_calibration, n_permutations,
+                                        permutation_seed, ljung_box_fitdf, test) {
+  drift_calibration <- match.arg(drift_calibration, c("permutation", "asymptotic"))
+  for (name in c("n_permutations", "permutation_seed")) {
+    value <- get(name)
+    minimum <- if (name == "n_permutations") 1 else 0
+    if (!is.numeric(value) || length(value) != 1L || !is.finite(value) ||
+        value < minimum || value != floor(value) || value > .Machine$integer.max) {
+      stop(name, " must be a finite integer >= ", minimum, ".")
+    }
+  }
+  if (drift_calibration == "permutation" && "Ljung-Box" %in% test &&
+      ljung_box_fitdf != 0L) {
+    stop("ljung_box_fitdf must be 0 for permutation calibration; use drift_calibration = 'asymptotic' for legacy fitted-model degrees of freedom.")
+  }
+  drift_calibration
+}
+
+# The statistic is unchanged: only its reference distribution is replaced.
+.ljung_box_statistic_centered <- function(centered, denominator, segment_lag) {
+  n <- ncol(centered)
+  q <- numeric(nrow(centered))
+  for (h in seq_len(segment_lag)) {
+    cross <- rowSums(centered[, (h + 1L):n, drop = FALSE] *
+                    centered[, seq_len(n - h), drop = FALSE])
+    q <- q + (cross / denominator)^2 / (n - h)
+  }
+  n * (n + 2) * q
+}
+
+# Uniform permutations with replacement, including the observed statistic via
+# the +1 correction. Shared columns preserve cross-feature dependence.
+.compute_permutation_ljung_box <- function(segment, segment_lag,
+                                           n_permutations = 999L,
+                                           permutation_seed = 104729L,
+                                           permutations = NULL) {
+  empty <- rep(NA_real_, nrow(segment))
+  result <- list(raw_p_value = empty, adjusted_p_value = empty, statistic = empty,
+                 permutation_maxima = numeric(0))
+  if (is.na(segment_lag) || !nrow(segment)) return(result)
+  z <- log1p(segment)
+  eligible <- rowSums(!is.finite(z)) == 0L
+  centered <- sweep(z, 1L, rowMeans(z), "-")
+  denominator <- rowSums(centered^2)
+  eligible <- eligible & is.finite(denominator) & denominator > .Machine$double.eps
+  ids <- which(eligible)
+  if (!length(ids)) return(result)
+  centered <- centered[ids, , drop = FALSE]
+  denominator <- denominator[ids]
+  n <- ncol(centered)
+  observed <- .ljung_box_statistic_centered(centered, denominator, segment_lag)
+
+  if (is.null(permutations)) {
+    had_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+    if (had_seed) old_seed <- get(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+    old_kind <- RNGkind()
+    on.exit({
+      do.call(RNGkind, as.list(old_kind))
+      if (had_seed) assign(".Random.seed", old_seed, envir = .GlobalEnv)
+      else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE))
+        rm(".Random.seed", envir = .GlobalEnv)
+    }, add = TRUE)
+    if (getRversion() >= "3.6.0") {
+      RNGkind("Mersenne-Twister", "Inversion", "Rejection")
+    } else {
+      RNGkind("Mersenne-Twister", "Inversion")
+    }
+    set.seed(permutation_seed)
+  } else {
+    # Internal deterministic hook for exhaustive reference tests only.
+    stopifnot(is.matrix(permutations), nrow(permutations) == n,
+              all(apply(permutations, 2L, function(x) identical(sort(as.integer(x)), seq_len(n)))))
+    n_permutations <- ncol(permutations)
+  }
+  raw_exceedances <- integer(length(ids))
+  maxima <- numeric(n_permutations)
+  for (b in seq_len(n_permutations)) {
+    permutation <- if (is.null(permutations)) sample.int(n) else permutations[, b]
+    permuted <- .ljung_box_statistic_centered(
+      centered[, permutation, drop = FALSE], denominator, segment_lag
+    )
+    # Small tolerance counts numerical ties conservatively.
+    raw_exceedances <- raw_exceedances +
+      (permuted >= observed - 1e-12 * pmax(1, abs(observed)))
+    maxima[b] <- max(permuted)
+  }
+  result$raw_p_value[ids] <- (1 + raw_exceedances) / (n_permutations + 1)
+  result$adjusted_p_value[ids] <- vapply(observed, function(value) {
+    (1 + sum(maxima >= value - 1e-12 * max(1, abs(value)))) / (n_permutations + 1)
+  }, numeric(1))
+  result$statistic[ids] <- observed
+  result$permutation_maxima <- maxima
+  result
+}
+
+.compute_segment_autocorrelation_tests <- function(segment, seg_run, test,
+                                                    segment_lag, model_df,
+                                                    drift_calibration = "permutation",
+                                                    n_permutations = 999L,
+                                                    permutation_seed = 104729L) {
+  if (identical(test, "Ljung-Box") && drift_calibration == "permutation") {
+    return(.compute_permutation_ljung_box(segment, segment_lag,
+                                          n_permutations, permutation_seed))
+  }
+  if (identical(test, "Ljung-Box")) {
+    raw <- .compute_ljung_box_pvalues(segment, segment_lag, model_df)
+  } else {
+    if (!requireNamespace("lmtest", quietly = TRUE)) {
+      stop("Package 'lmtest' is required for DW test. Please install it.")
+    }
+    raw <- apply(segment, 1, function(x) {
+      x_log <- log1p(x)
+      tryCatch(lmtest::dwtest(x_log ~ seg_run)$p.value,
+               error = function(e) NA_real_)
+    })
+  }
+  list(raw_p_value = raw, adjusted_p_value = p.adjust(raw, method = "fdr"))
+}
+
 .compute_ljung_box_pvalues <- function(segment, segment_lag, model_df) {
   if (is.na(segment_lag)) {
     return(rep(NA_real_, nrow(segment)))
@@ -415,40 +534,15 @@ adjust_outliers_mad <- function(data) {
   p_vals
 }
 
-.compute_segment_autocorrelation_pvalues <- function(segment,
-                                                     seg_run,
-                                                     test,
-                                                     segment_lag,
-                                                     model_df) {
-  if (identical(test, "Ljung-Box") && is.na(segment_lag)) {
-    return(rep(NA_real_, nrow(segment)))
-  }
-  if (identical(test, "DW") && !requireNamespace("lmtest", quietly = TRUE)) {
-    stop("Package 'lmtest' is required for DW test. Please install it.")
-  }
-  if (identical(test, "Ljung-Box")) {
-    return(p.adjust(
-      .compute_ljung_box_pvalues(
-        segment = segment,
-        segment_lag = segment_lag,
-        model_df = model_df
-      ),
-      method = "fdr"
-    ))
-  }
-  p_vals <- apply(segment, 1, function(x) {
-    x_log <- log1p(x)
-    if (test == "DW") {
-      tryCatch(
-        lmtest::dwtest(x_log ~ seg_run)$p.value,
-        error = function(e)
-          NA_real_
-      )
-    } else {
-      stop("Invalid test method. Use 'Ljung-Box' or 'DW'.")
-    }
-  })
-  p.adjust(p_vals, method = "fdr")
+.compute_segment_autocorrelation_pvalues <- function(segment, seg_run, test,
+                                                       segment_lag, model_df,
+                                                       drift_calibration = "permutation",
+                                                       n_permutations = 999L,
+                                                       permutation_seed = 104729L) {
+  .compute_segment_autocorrelation_tests(
+    segment, seg_run, test, segment_lag, model_df,
+    drift_calibration, n_permutations, permutation_seed
+  )$adjusted_p_value
 }
 
 .prepare_autocorrelation_correction <- function(data,
@@ -459,7 +553,10 @@ adjust_outliers_mad <- function(data) {
                                                 ljung_box_fitdf,
                                                 detrend,
                                                 spline_method,
-                                                max_fdr_threshold) {
+                                                max_fdr_threshold,
+                                                drift_calibration = "permutation",
+                                                n_permutations = 999L,
+                                                permutation_seed = 104729L) {
   batch_vec <- batch
   unique_batch <- unique(batch_vec)
   prepared <- list(
@@ -491,7 +588,10 @@ adjust_outliers_mad <- function(data) {
         seg_run = seg_run,
         test = test,
         segment_lag = segment_lag,
-        model_df = model_df
+        model_df = model_df,
+        drift_calibration = drift_calibration,
+        n_permutations = n_permutations,
+        permutation_seed = permutation_seed
       )
       candidate_ids <- which(adjusted_p < max_fdr_threshold)
       batch_info$adjusted_p <- adjusted_p
@@ -612,18 +712,48 @@ adjust_outliers_mad <- function(data) {
 #' If `NULL`, the lag is selected adaptively for each batch segment using
 #' `max(min(10, floor(n / 5)), df + 3)` and then capped at `n - 1`.
 #' @param test A character string specifying the autocorrelation test to use ("Ljung-Box" or "DW").
-#' @param ljung_box_fitdf Non-negative integer passed to [stats::Box.test()] as
-#' `fitdf`. The default is `0` because WiNN does not fit an ARMA model before
-#' testing. Set this to `1` only to reproduce the legacy WiNN gate or for a
-#' documented sensitivity analysis.
+#' @param ljung_box_fitdf Non-negative integer passed to [stats::Box.test()]
+#' under asymptotic calibration. Must be `0` for permutation calibration.
 #' @param detrend A character string indicating the method for detrending ("mean" or "spline").
-#' @param fdr_threshold A numeric value specifying the FDR threshold for significance.
+#' @param fdr_threshold Significance threshold: per-segment FWER for the
+#' default permutation drift gate; BH FDR for the asymptotic drift gate.
 #' @param spline_method A character string specifying the spline method when detrend="spline" ("conservative" or "standard").
 #' @param gate Optional gate mode: `"selective"`, `"all"`, or `"none"`.
 #' When `NULL`, the historical behavior is retained: `detrend = "mean"` is
 #' selective and `detrend = "spline"` corrects all testable profiles.
 #' @param return_diagnostics Logical; if `TRUE`, return profile-level test and
 #' correction diagnostics together with the corrected matrix.
+#' @param drift_calibration `"permutation"` (default) uses 999 shared column
+#' permutations and a single-step maxT family-wise gate for Ljung-Box statistics.
+#' `"asymptotic"` reproduces the legacy chi-square p-values and BH gate.
+#' The DW test retains its asymptotic p-values and BH adjustment.
+#' @param n_permutations Positive integer number of random permutations (default
+#' `999`). The observed ordering is additionally included by the +1 correction.
+#' @param permutation_seed Non-negative integer local seed (default `104729`).
+#' The caller's `.Random.seed` and RNG kinds are restored. R's cached
+#' Box-Muller normal variate is reset by local seeding; use Inversion normals
+#' if the subsequent normal stream must be identical.
+#' R >= 3.6 uses the Rejection sample kind;
+#' older R uses its supported sample kind and may give different permutations.
+#' @details The default drift gate compares each observed Ljung-Box statistic
+#' with the maximum across features in each of the shared random permutations.
+#' Its adjusted p-value is `(1 + number of permutation maxima >= observed Q) /
+#' (n_permutations + 1)`. Raw permutation p-values are diagnostic only; no BH
+#' adjustment is applied to them. Ties are counted conservatively.
+#'
+#' For segments fixed independently of the tested intensities, the maxT gate
+#' controls family-wise error within each segment when the joint null-feature
+#' profiles are exchangeable across its columns. It preserves cross-feature
+#' dependence and does not require normality. Featurewise MAD preparation and
+#' log1p commute with these permutations. Zero autocorrelation alone does not
+#' imply exchangeability. Structured biological groups or periodic sample types
+#' can violate the assumption and be selected without technical drift.
+#' The guarantee does not extend to data-selected segmentation, automatic
+#' parameter tuning, all segments jointly, or the complete correction pipeline.
+#' It does not protect biological effects altered by MAD or PQN.
+#' The legacy argument name `fdr_threshold` is retained: it is a per-segment
+#' FWER threshold for the default drift gate, and a BH threshold for the legacy
+#' drift gate and the separate ANOVA batch gate.
 #' @return A numeric matrix with drift corrected, or a list containing the
 #' matrix and diagnostics when `return_diagnostics = TRUE`.
 #' @examples
@@ -643,13 +773,19 @@ autocorrelation_correct <- function(data,
                                     fdr_threshold = 0.05,
                                     spline_method = "conservative",
                                     gate = NULL,
-                                    return_diagnostics = FALSE) {
+                                    return_diagnostics = FALSE,
+                                    drift_calibration = "permutation",
+                                    n_permutations = 999L,
+                                    permutation_seed = 104729L) {
   .validate_intensity_matrix(data, require_nonnegative = TRUE)
   .validate_batch(batch, ncol(data))
   .validate_run_order(run_order, batch, ncol(data))
   .validate_probability(fdr_threshold, "fdr_threshold")
   .validate_flag(return_diagnostics, "return_diagnostics")
   ljung_box_fitdf <- .validate_ljung_box_fitdf(ljung_box_fitdf)
+  drift_calibration <- .validate_drift_calibration(
+    drift_calibration, n_permutations, permutation_seed, ljung_box_fitdf, test
+  )
   if (!identical(test, "Ljung-Box") && !identical(test, "DW")) {
     stop("test must be either 'Ljung-Box' or 'DW'.")
   }
@@ -693,37 +829,15 @@ autocorrelation_correct <- function(data,
       model_df = model_df
     )
     seg_run <- if (!is.null(run_order)) run_order[idx] else seq_along(idx)
-    p_values <- rep(NA_real_, nrow(segment))
+    p_values <- adjusted_values <- rep(NA_real_, nrow(segment))
     if (!identical(gate, "none")) {
-      p_values <- apply(segment, 1, function(x) {
-        x_log <- log1p(x)
-        if (test == "Ljung-Box") {
-          if (is.na(segment_lag)) {
-            return(NA_real_)
-          }
-          tryCatch(
-            Box.test(
-              x_log,
-              lag = segment_lag,
-              type = "Ljung-Box",
-              fitdf = model_df
-            )$p.value,
-            error = function(e) NA_real_
-          )
-        } else if (test == "DW") {
-          if (!requireNamespace("lmtest", quietly = TRUE)) {
-            stop("Package 'lmtest' is required for DW test. Please install it.")
-          }
-          tryCatch(
-            lmtest::dwtest(x_log ~ seg_run)$p.value,
-            error = function(e) NA_real_
-          )
-        } else {
-          stop("Invalid test method. Use 'Ljung-Box' or 'DW'.")
-        }
-      })
+      test_result <- .compute_segment_autocorrelation_tests(
+        segment, seg_run, test, segment_lag, model_df,
+        drift_calibration, n_permutations, permutation_seed
+      )
+      p_values <- test_result$raw_p_value
+      adjusted_values <- test_result$adjusted_p_value
     }
-    adjusted_values <- p.adjust(p_values, method = "fdr")
     testable <- is.finite(p_values)
     selective_decision <- testable & is.finite(adjusted_values) &
       adjusted_values < fdr_threshold
@@ -831,6 +945,10 @@ autocorrelation_correct <- function(data,
       testable = testable,
       lag = if (identical(test, "Ljung-Box")) segment_lag else NA_integer_,
       ljung_box_fitdf = if (identical(test, "Ljung-Box")) model_df else NA_integer_,
+      drift_calibration = if (identical(test, "Ljung-Box")) drift_calibration else "asymptotic",
+      multiplicity_adjustment = if (identical(test, "Ljung-Box") && drift_calibration == "permutation") "maxT" else "BH",
+      n_permutations = if (identical(test, "Ljung-Box") && drift_calibration == "permutation" && gate != "none" && any(testable)) as.integer(n_permutations) else 0L,
+      permutation_seed = if (identical(test, "Ljung-Box") && drift_calibration == "permutation") as.integer(permutation_seed) else NA_integer_,
       raw_p_value = as.numeric(p_values),
       adjusted_p_value = as.numeric(adjusted_values),
       selective_significance = selective_decision,
@@ -1141,7 +1259,8 @@ scale_by_batch <- function(data, batch) {
 #' these will be used for normalization and parameter tuning.
 #' @param parameters A character string specifying fixed (`"fixed"`, the
 #' default) or QC-tuned (`"auto"`) parameters. Auto mode requires controls.
-#' @param fdr_threshold Fixed-mode FDR threshold for drift and selective ANOVA
+#' @param fdr_threshold Fixed-mode threshold: per-segment FWER for default
+#' permutation drift selection, BH FDR for asymptotic drift and selective ANOVA
 #' batch correction. Auto mode searches 0.10, 0.05, and 0.01.
 #' @param median_adjustment Fixed-mode median adjustment (`"shrink"`,
 #' `"normalize"`, or `"none"`). Auto mode searches `"shrink"` and
@@ -1158,9 +1277,8 @@ scale_by_batch <- function(data, batch) {
 #' @param lag An optional integer specifying the lag for the autocorrelation test.
 #' If `NULL`, `autocorrelation_correct()` selects the lag adaptively for each
 #' batch segment.
-#' @param ljung_box_fitdf Non-negative integer passed to [stats::Box.test()].
-#' The default is `0` because no ARMA model is fitted. Use `1` only for legacy
-#' reproduction or a documented sensitivity analysis.
+#' @param ljung_box_fitdf Non-negative integer passed to [stats::Box.test()]
+#' under asymptotic calibration. Must be `0` for permutation calibration.
 #' @param scale_by_batch Logical indicating whether to scale data by batch after corrections.
 #' @param pelt_penalty Optional fkPELT penalty specification. Use a positive
 #' numeric value, `"bic"`, `"mbic"`, or `NULL`. When `NULL`, fkPELT uses
@@ -1168,6 +1286,37 @@ scale_by_batch <- function(data, batch) {
 #' @param return_details Logical. The default `FALSE` returns the corrected
 #' matrix for backward compatibility. `TRUE` returns a `winn_result` list with
 #' the matrix, selected parameters, batch assignments, and stage decisions.
+#' @param drift_calibration `"permutation"` (default) uses 999 shared column
+#' permutations and a single-step maxT family-wise gate for Ljung-Box statistics.
+#' `"asymptotic"` reproduces the legacy chi-square p-values and BH gate.
+#' The DW test retains its asymptotic p-values and BH adjustment.
+#' @param n_permutations Positive integer number of random permutations (default
+#' `999`). The observed ordering is additionally included by the +1 correction.
+#' @param permutation_seed Non-negative integer local seed (default `104729`).
+#' The caller's `.Random.seed` and RNG kinds are restored. R's cached
+#' Box-Muller normal variate is reset by local seeding; use Inversion normals
+#' if the subsequent normal stream must be identical.
+#' R >= 3.6 uses the Rejection sample kind;
+#' older R uses its supported sample kind and may give different permutations.
+#' @details The default drift gate compares each observed Ljung-Box statistic
+#' with the maximum across features in each of the shared random permutations.
+#' Its adjusted p-value is `(1 + number of permutation maxima >= observed Q) /
+#' (n_permutations + 1)`. Raw permutation p-values are diagnostic only; no BH
+#' adjustment is applied to them. Ties are counted conservatively.
+#'
+#' For segments fixed independently of the tested intensities, the maxT gate
+#' controls family-wise error within each segment when the joint null-feature
+#' profiles are exchangeable across its columns. It preserves cross-feature
+#' dependence and does not require normality. Featurewise MAD preparation and
+#' log1p commute with these permutations. Zero autocorrelation alone does not
+#' imply exchangeability. Structured biological groups or periodic sample types
+#' can violate the assumption and be selected without technical drift.
+#' The guarantee does not extend to data-selected segmentation, automatic
+#' parameter tuning, all segments jointly, or the complete correction pipeline.
+#' It does not protect biological effects altered by MAD or PQN.
+#' The legacy argument name `fdr_threshold` is retained: it is a per-segment
+#' FWER threshold for the default drift gate, and a BH threshold for the legacy
+#' drift gate and the separate ANOVA batch gate.
 #' @return A numeric matrix of corrected intensities, or a structured
 #' `winn_result` when `return_details = TRUE`.
 #' @examples
@@ -1192,7 +1341,10 @@ winn <- function(data,
                  ljung_box_fitdf = 0L,
                  scale_by_batch = FALSE,
                  pelt_penalty = NULL,
-                 return_details = FALSE) {
+                 return_details = FALSE,
+                 drift_calibration = "permutation",
+                 n_permutations = 999L,
+                 permutation_seed = 104729L) {
   # Input validation
   if (!is.matrix(data) && !is.data.frame(data)) {
     stop("Data must be a matrix or data frame.")
@@ -1255,6 +1407,9 @@ winn <- function(data,
   
   .validate_probability(fdr_threshold, "fdr_threshold")
   ljung_box_fitdf <- .validate_ljung_box_fitdf(ljung_box_fitdf)
+  drift_calibration <- .validate_drift_calibration(
+    drift_calibration, n_permutations, permutation_seed, ljung_box_fitdf, test
+  )
   .validate_flag(scale_by_batch, "scale_by_batch")
   .validate_flag(return_details, "return_details")
   if (!is.null(lag) && (length(lag) != 1 || !is.numeric(lag) || is.na(lag) ||
@@ -1357,6 +1512,9 @@ winn <- function(data,
               lag = lag,
               test = current_test,
               ljung_box_fitdf = ljung_box_fitdf,
+              drift_calibration = drift_calibration,
+              n_permutations = n_permutations,
+              permutation_seed = permutation_seed,
               detrend = detrend_non_autocorrelated,
               spline_method = current_spline_method,
               max_fdr_threshold = if (detrend_non_autocorrelated == "mean") {
@@ -1471,6 +1629,9 @@ winn <- function(data,
                       batch_option = batch_option,
                       pelt_penalty = attr(current_batch, "pelt_penalty"),
                       test = current_test,
+                      drift_calibration = if (identical(current_test, "Ljung-Box")) drift_calibration else "asymptotic",
+                      n_permutations = if (identical(current_test, "Ljung-Box") && drift_calibration == "permutation") n_permutations else 0L,
+                      permutation_seed = permutation_seed,
                       ljung_box_fitdf = if (identical(current_test, "Ljung-Box")) {
                         ljung_box_fitdf
                       } else {
@@ -1520,7 +1681,7 @@ winn <- function(data,
     }
     message("  Autocorrelation test: ",
             best_params$test,
-            " (FDR: ",
+            " (gate threshold: ",
             best_params$acorr_fdr,
             ")")
     if (identical(best_params$test, "Ljung-Box")) {
@@ -1554,6 +1715,9 @@ winn <- function(data,
         lag = lag,
         test = best_params$test,
         ljung_box_fitdf = ljung_box_fitdf,
+        drift_calibration = drift_calibration,
+        n_permutations = n_permutations,
+        permutation_seed = permutation_seed,
         detrend = detrend_non_autocorrelated,
         fdr_threshold = drift_fdr,
         spline_method = best_params$spline_method,
@@ -1629,7 +1793,7 @@ winn <- function(data,
     message(
       "Correcting drift using autocorrelation test (",
       test,
-      ") with FDR threshold: ",
+      ") with gate threshold: ",
       fdr_threshold,
       "..."
     )
@@ -1643,6 +1807,9 @@ winn <- function(data,
       lag = lag,
       test = test,
       ljung_box_fitdf = ljung_box_fitdf,
+      drift_calibration = drift_calibration,
+      n_permutations = n_permutations,
+      permutation_seed = permutation_seed,
       detrend = detrend_non_autocorrelated,
       fdr_threshold = fdr_threshold,
       spline_method = spline_method,
@@ -1736,6 +1903,9 @@ winn <- function(data,
       batch_source = batch_source,
       pelt_penalty = attr(batch, "pelt_penalty"),
       test = test,
+      drift_calibration = if (identical(test, "Ljung-Box")) drift_calibration else "asymptotic",
+      n_permutations = if (identical(test, "Ljung-Box") && drift_calibration == "permutation") n_permutations else 0L,
+      permutation_seed = permutation_seed,
       ljung_box_fitdf = if (identical(test, "Ljung-Box")) {
         ljung_box_fitdf
       } else {

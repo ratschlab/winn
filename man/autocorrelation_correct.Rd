@@ -15,7 +15,10 @@ autocorrelation_correct(
   fdr_threshold = 0.05,
   spline_method = "conservative",
   gate = NULL,
-  return_diagnostics = FALSE
+  return_diagnostics = FALSE,
+  drift_calibration = "permutation",
+  n_permutations = 999L,
+  permutation_seed = 104729L
 )
 }
 \arguments{
@@ -32,14 +35,13 @@ If \code{NULL}, the lag is selected adaptively for each batch segment using
 
 \item{test}{A character string specifying the autocorrelation test to use ("Ljung-Box" or "DW").}
 
-\item{ljung_box_fitdf}{Non-negative integer passed to \code{\link[stats:Box.test]{stats::Box.test()}} as
-\code{fitdf}. The default is \code{0} because WiNN does not fit an ARMA model before
-testing. Set this to \code{1} only to reproduce the legacy WiNN gate or for a
-documented sensitivity analysis.}
+\item{ljung_box_fitdf}{Non-negative integer passed to \code{\link[stats:Box.test]{stats::Box.test()}}
+under asymptotic calibration. Must be \code{0} for permutation calibration.}
 
 \item{detrend}{A character string indicating the method for detrending ("mean" or "spline").}
 
-\item{fdr_threshold}{A numeric value specifying the FDR threshold for significance.}
+\item{fdr_threshold}{Significance threshold: per-segment FWER for the
+default permutation drift gate; BH FDR for the asymptotic drift gate.}
 
 \item{spline_method}{A character string specifying the spline method when detrend="spline" ("conservative" or "standard").}
 
@@ -49,6 +51,21 @@ selective and \code{detrend = "spline"} corrects all testable profiles.}
 
 \item{return_diagnostics}{Logical; if \code{TRUE}, return profile-level test and
 correction diagnostics together with the corrected matrix.}
+
+\item{drift_calibration}{\code{"permutation"} (default) uses 999 shared column
+permutations and a single-step maxT family-wise gate for Ljung-Box statistics.
+\code{"asymptotic"} reproduces the legacy chi-square p-values and BH gate.
+The DW test retains its asymptotic p-values and BH adjustment.}
+
+\item{n_permutations}{Positive integer number of random permutations (default
+\code{999}). The observed ordering is additionally included by the +1 correction.}
+
+\item{permutation_seed}{Non-negative integer local seed (default \code{104729}).
+The caller's \code{.Random.seed} and RNG kinds are restored. R's cached
+Box-Muller normal variate is reset by local seeding; use Inversion normals
+if the subsequent normal stream must be identical.
+R >= 3.6 uses the Rejection sample kind;
+older R uses its supported sample kind and may give different permutations.}
 }
 \value{
 A numeric matrix with drift corrected, or a list containing the
@@ -59,6 +76,26 @@ This function corrects for drift effects in metabolomics data by detrending
 based on run order within each batch segment. When \code{run_order} is supplied,
 every segment is sorted by that vector for both testing and smoothing, and
 the corrected values are then restored to the original matrix-column order.
+}
+\details{
+The default drift gate compares each observed Ljung-Box statistic
+with the maximum across features in each of the shared random permutations.
+Its adjusted p-value is \verb{(1 + number of permutation maxima >= observed Q) / (n_permutations + 1)}. Raw permutation p-values are diagnostic only; no BH
+adjustment is applied to them. Ties are counted conservatively.
+
+For segments fixed independently of the tested intensities, the maxT gate
+controls family-wise error within each segment when the joint null-feature
+profiles are exchangeable across its columns. It preserves cross-feature
+dependence and does not require normality. Featurewise MAD preparation and
+log1p commute with these permutations. Zero autocorrelation alone does not
+imply exchangeability. Structured biological groups or periodic sample types
+can violate the assumption and be selected without technical drift.
+The guarantee does not extend to data-selected segmentation, automatic
+parameter tuning, all segments jointly, or the complete correction pipeline.
+It does not protect biological effects altered by MAD or PQN.
+The legacy argument name \code{fdr_threshold} is retained: it is a per-segment
+FWER threshold for the default drift gate, and a BH threshold for the legacy
+drift gate and the separate ANOVA batch gate.
 }
 \examples{
 set.seed(1)
